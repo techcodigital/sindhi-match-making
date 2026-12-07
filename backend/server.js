@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const mongoose = require('mongoose');
 const cloudinary = require('cloudinary').v2;
+const axios = require('axios');
 
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
@@ -17,6 +18,8 @@ cloudinary.config({
 
 
 const PORT = Number(process.env.PORT || 4000);
+const otpStore = new Map();
+const otpCooldown = new Map();
 const databaseFile = path.join(__dirname, 'data', 'database.json');
 
 const image = id => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=700&q=80`;
@@ -206,7 +209,27 @@ function readBody(request) {
     });
   });
 }
+// gpt update ...
+async function sendApitxtOtp(mobile, otp) {
+  const authkey = process.env.APITXT_AUTH_KEY;
 
+  if (!authkey) {
+    throw new Error('APITxT API key missing in backend .env');
+  }
+
+  const result = await axios.get('https://apitxt.com/api/sendOTP', {
+    params: {
+      authkey,
+      mobile,
+      otp
+    },
+    timeout: 15000
+  });
+
+  console.log('APITxT response:', result.data);
+  return result.data;
+}
+// .....
 function currentUser(request, database) {
   const token = request.headers.authorization?.replace('Bearer ', '');
   const userId = token && database.sessions[token];
@@ -275,7 +298,118 @@ const server = http.createServer(async (request, response) => {
         database: mongoose.connection.name
       });
     }
+// SEND OTP
+if (request.method === 'POST' && url.pathname === '/api/auth/send-otp') {
+  const { mobile } = await readBody(request);
+  const phone = String(mobile || '').replace(/\D/g, '');
 
+  if (!/^[6-9]\d{9}$/.test(phone)) {
+    return send(response, 400, { error: 'Invalid mobile number.' });
+  }
+
+  const lastSent = otpCooldown.get(phone);
+
+  if (lastSent && Date.now() - lastSent < 30000) {
+    return send(response, 429, {
+      error: 'Please wait 30 seconds before requesting another OTP.'
+    });
+  }
+
+  const otp = crypto.randomInt(100000, 1000000).toString();
+
+  try {
+    await sendApitxtOtp(`91${phone}`, otp);
+
+    otpStore.set(phone, {
+      otp,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      attempts: 0
+    });
+
+    otpCooldown.set(phone, Date.now());
+
+    return send(response, 200, {
+      success: true,
+      message: 'OTP sent successfully.'
+    });
+  } catch (error) {
+    console.error('APITxT error:', error.response?.data || error.message);
+
+    return send(response, 502, {
+      error: 'OTP could not be sent. Please try again.'
+    });
+  }
+}
+
+// VERIFY OTP
+if (request.method === 'POST' && url.pathname === '/api/auth/verify-otp') {
+  const { mobile, otp } = await readBody(request);
+  const phone = String(mobile || '').replace(/\D/g, '');
+  const record = otpStore.get(phone);
+
+  if (!/^[6-9]\d{9}$/.test(phone) || !record) {
+    return send(response, 400, {
+      error: 'Please request a new OTP.'
+    });
+  }
+
+  if (Date.now() > record.expiresAt) {
+    otpStore.delete(phone);
+    return send(response, 400, { error: 'OTP expired.' });
+  }
+
+  if (record.attempts >= 5) {
+    otpStore.delete(phone);
+    return send(response, 429, {
+      error: 'Too many incorrect attempts. Request a new OTP.'
+    });
+  }
+
+  record.attempts++;
+
+  if (String(otp || '') !== record.otp) {
+    return send(response, 400, { error: 'Incorrect OTP.' });
+  }
+
+  otpStore.delete(phone);
+
+  const normalizedPhone = `+91${phone}`;
+
+  let user = database.users.find(
+    item => item.phone === normalizedPhone
+  );
+
+  if (!user) {
+    user = {
+      id: crypto.randomUUID(),
+      phone: normalizedPhone,
+      profileId: null,
+      createdAt: new Date().toISOString()
+    };
+
+    database.users.push(user);
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  database.sessions[token] = user.id;
+
+  await writeDatabase(database);
+
+  return send(response, 200, {
+    token,
+    user: {
+      id: user.id,
+      phone: user.phone,
+      profileId: user.profileId
+    },
+    profile: user.profileId
+      ? database.profiles.find(
+          profile => profile.id === user.profileId
+        )
+      : null
+  });
+}
+// .....
     if (request.method === 'POST' && url.pathname === '/api/auth/firebase-login') {
       const { idToken = '' } = await readBody(request);
 
